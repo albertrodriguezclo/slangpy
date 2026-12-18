@@ -731,8 +731,22 @@ NB_NOINLINE void bind_device_properties(nb::class_<sgl::Device, sgl::Object>& de
     device.def("has_capability", &Device::has_capability, "capability"_a, D(Device, has_capability));
     device.def("get_format_support", &Device::get_format_support, "format"_a, D(Device, get_format_support));
 
+    device.def_prop_ro("shader_coverage", &Device::shader_coverage);
     device.def_prop_ro("slang_session", &Device::slang_session, D(Device, slang_session));
-    device.def("close", &Device::close, D(Device, close));
+    device.def(
+        "close",
+        [](Device* self)
+        {
+            self->_close(
+                [self]()
+                {
+                    nb::gil_scoped_release release;
+                    self->wait();
+                }
+            );
+        },
+        D(Device, close)
+    );
 }
 
 NB_NOINLINE void bind_device_resources(nb::class_<sgl::Device, sgl::Object>& device)

@@ -140,6 +140,7 @@ If you use SlangPy in a research project leading to a publication, please cite t
     src/compiler_targets
     src/profiling
     src/developer_guide
+    src/shader_coverage
 
 .. toctree::
     :maxdepth: 1

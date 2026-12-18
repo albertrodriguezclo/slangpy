@@ -2,6 +2,8 @@
 
 #include "shader.h"
 
+#include "sgl/device/shader_coverage_internal.h"
+
 #include "sgl/device/device.h"
 #include "sgl/device/compiler_target.h"
 #include "sgl/device/helpers.h"
@@ -12,6 +14,7 @@
 #include "sgl/device/pipeline.h"
 #include "sgl/device/hot_reload.h"
 #include "sgl/device/cache_writer.h"
+#include "sgl/device/resource.h"
 
 #include "sgl/core/blocking_wait.h"
 #include "sgl/core/type_utils.h"
@@ -35,6 +38,12 @@
 #include <vector>
 
 namespace sgl {
+
+ShaderProgramData::ShaderProgramData(Device* device, slang::ISession* session, slang::IComponentType* component)
+    : SlangComponentData(device, session, component)
+{
+}
+ShaderProgramData::~ShaderProgramData() = default;
 
 static bool write_module_bytes_to_cache(
     const std::string& module_name,
@@ -546,6 +555,10 @@ void SlangSession::recreate_session()
         program->link(build);
     }
 
+    // Allocate and validate the entire coverage registration before committing a reload.
+    if (m_desc.compiler_options.coverage)
+        m_device->_register_shader_coverage(build);
+
     // On success, store it all.
     m_data = build.session;
     for (auto module : m_registered_modules) {
@@ -569,6 +582,17 @@ void SlangSession::create_session(SlangSessionBuild& build)
     CompilerOptionEntries target_options;
 
     const SlangCompilerOptions& options = m_desc.compiler_options;
+    if (options.coverage) {
+        session_options.add(slang::CompilerOptionName::TraceCoverageBoolean, options.coverage->boolean);
+        session_options.add(slang::CompilerOptionName::TraceCoverage, options.coverage->lines);
+        session_options.add(slang::CompilerOptionName::TraceFunctionCoverage, options.coverage->functions);
+        session_options.add(slang::CompilerOptionName::TraceBranchCoverage, options.coverage->branches);
+        session_options.add(
+            slang::CompilerOptionName::TraceCoverageCounterByteWidth,
+            int(options.coverage->counter_width / 8)
+        );
+    }
+
     const auto target = resolve_compiler_target(*m_device, options);
     // Supply NVAPI declarations and DXC headers when enabled in the resolved D3D12 target.
     // Slang uses these for NVAPI SER and atomic operations across shader-model profiles.
@@ -1819,6 +1843,9 @@ ShaderProgram::~ShaderProgram()
 void ShaderProgram::link(SlangSessionBuild& build_data) const
 {
     Device* device = m_device;
+    // Validate at program creation, when the device is fully constructed.
+    if (m_session->desc().compiler_options.coverage)
+        m_session->desc().compiler_options.validate_coverage(device);
     const ShaderProgramDesc& desc = m_desc;
     slang::ISession* session = build_data.session->slang_session;
 
@@ -1912,8 +1939,9 @@ void ShaderProgram::link(SlangSessionBuild& build_data) const
         report_diagnostics(diagnostics);
     }
 
+    auto data = make_ref<ShaderProgramData>(device, session, linked_program);
+
     // Create shader program.
-    Slang::ComPtr<rhi::IShaderProgram> rhi_shader_program;
     {
         rhi::ShaderProgramDesc rhi_desc{
             .slangGlobalScope = linked_program,
@@ -1921,8 +1949,18 @@ void ShaderProgram::link(SlangSessionBuild& build_data) const
         };
 
         Slang::ComPtr<ISlangBlob> diagnostics;
-        if (device->rhi_device()->createShaderProgram(rhi_desc, rhi_shader_program.writeRef(), diagnostics.writeRef())
-            != SLANG_OK) {
+        const auto& coverage_options = m_session->desc().compiler_options.coverage;
+        SlangResult result = coverage_options
+            ? ShaderCoverageProgramData::create_program(
+                  device,
+                  *coverage_options,
+                  rhi_desc,
+                  *data,
+                  diagnostics.writeRef()
+              )
+            : device->rhi_device()
+                  ->createShaderProgram(rhi_desc, data->rhi_shader_program.writeRef(), diagnostics.writeRef());
+        if (result != SLANG_OK) {
             std::string msg = append_diagnostics("Failed to create shader program", diagnostics);
             SGL_THROW(msg);
         }
@@ -1932,11 +1970,6 @@ void ShaderProgram::link(SlangSessionBuild& build_data) const
     // Report link time.
     log_debug("Linking shader program \"{}\" took {}", desc.label, string::format_duration(timer.elapsed_s()));
 
-    auto data = make_ref<ShaderProgramData>(device, session, linked_program);
-
-    // Store program info.
-    data->rhi_shader_program = rhi_shader_program;
-
     // Store resulting program.
     build_data.programs[this] = std::move(data);
 }
@@ -1944,7 +1977,10 @@ void ShaderProgram::link(SlangSessionBuild& build_data) const
 void ShaderProgram::store_built_data(SlangSessionBuild& build_data)
 {
     // Store built program data
-    m_data = build_data.programs[this];
+    auto data = build_data.programs[this];
+    if (data->coverage && !data->coverage->generation_id)
+        m_device->_register_shader_coverage(build_data);
+    m_data = std::move(data);
 
     // Notify all registered pipelines that this program has rebuilt.
     for (auto pipeline : m_registered_pipelines)

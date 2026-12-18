@@ -2,6 +2,8 @@
 
 #include "device.h"
 
+#include "sgl/device/shader_coverage_internal.h"
+
 #include "sgl/device/surface.h"
 #include "sgl/device/resource.h"
 #include "sgl/device/sampler.h"
@@ -543,6 +545,12 @@ Device::~Device()
 
 void Device::_release_rhi_resources()
 {
+    m_state = State::closed;
+    auto* coverage = m_coverage_state.get();
+    if (coverage) {
+        coverage->programs.clear();
+        coverage->retained_bytes = 0;
+    }
     for (DeviceChild* resource : m_device_children)
         resource->_release_rhi_resources();
     m_device_children.clear();
@@ -583,6 +591,16 @@ FormatSupport Device::get_format_support(Format format) const
 
 void Device::close()
 {
+    _close(
+        [this]()
+        {
+            wait();
+        }
+    );
+}
+
+void Device::_close(const std::function<void()>& wait_callback)
+{
     if (is_closed())
         return;
 
@@ -590,6 +608,30 @@ void Device::close()
     // the last external owner.
     ref<Device> keep_alive(this);
 
+    // Reject new submissions and captures before the binding releases the GIL
+    // for the GPU wait. Reentrant close calls are no-ops, including from callbacks.
+    const State previous_state = m_state;
+    m_state = State::closed;
+
+    log_debug("Closing device {}", fmt::ptr(this));
+
+    try {
+        // Calls the usual wait(); Python bindings release the GIL for that call only.
+        wait_callback();
+
+        // Flush cache writer to ensure all pending writes are completed.
+        if (m_cache_writer)
+            m_cache_writer->flush();
+    } catch (...) {
+        // Teardown has not started. Preserve the resources and allow close() to
+        // retry instead of leaving a partially closed device after a failed wait.
+        m_state = previous_state;
+        throw;
+    }
+
+    // The GPU is idle: shutdown() repeats the wait and flush cheaply, then tears down.
+    // It pops the current-device stack only now, so a failed wait preserves it.
+    m_state = previous_state;
     if (auto error = shutdown(true))
         std::rethrow_exception(error);
 }
@@ -651,6 +693,10 @@ std::exception_ptr Device::shutdown(bool notify_callbacks) noexcept
     m_command_recording_submitted_callbacks.clear();
     m_command_recording_discarded_callbacks.clear();
 
+    if (auto* coverage = m_coverage_state.get()) {
+        coverage->programs.clear();
+        coverage->retained_bytes = 0;
+    }
     m_blitter.reset();
     m_debug_printer.reset();
 
@@ -669,6 +715,7 @@ std::exception_ptr Device::shutdown(bool notify_callbacks) noexcept
     );
 
     m_builtin_layout.reset();
+    m_internal_slang_session.reset();
     m_slang_session.reset();
     m_hot_reload.reset();
 
@@ -677,11 +724,27 @@ std::exception_ptr Device::shutdown(bool notify_callbacks) noexcept
 
 void Device::close_all_devices()
 {
+    _close_all_devices(
+        [](Device* device)
+        {
+            device->wait();
+        }
+    );
+}
+
+void Device::_close_all_devices(const std::function<void(Device*)>& wait_callback)
+{
     std::vector<ref<Device>> devices = get_created_devices();
     std::exception_ptr error;
     for (auto it = devices.rbegin(); it != devices.rend(); ++it) {
+        auto* device = it->get();
         try {
-            (*it)->close();
+            device->_close(
+                [&wait_callback, device]()
+                {
+                    wait_callback(device);
+                }
+            );
         } catch (...) {
             if (!error)
                 error = std::current_exception();
@@ -914,6 +977,23 @@ void Device::convert_coop_vec_matrix(
     );
 }
 
+SlangSession* Device::_internal_slang_session()
+{
+    SGL_CHECK(!is_closed(), "Device is closed");
+    if (!m_slang_session->desc().compiler_options.coverage)
+        return m_slang_session;
+
+    if (!m_internal_slang_session) {
+        // Internal blit and UI programs must not inherit application instrumentation.
+        // Copy the full descriptor to preserve include paths, cache settings and
+        // other compiler options, then disable coverage before compiling any modules.
+        auto desc = m_slang_session->desc();
+        desc.compiler_options.coverage.reset();
+        m_internal_slang_session = create_slang_session(std::move(desc));
+    }
+    return m_internal_slang_session;
+}
+
 ref<SlangSession> Device::create_slang_session(SlangSessionDesc desc)
 {
     // The new session uses the device's Slang global session, which the default session's prefetching may use.
@@ -1118,10 +1198,20 @@ uint64_t Device::submit_command_buffers(
         "Native handle supplied for CUDA stream is not of type CUstream."
     );
 
+    SGL_CHECK(!is_closed(), "Device is closed");
+
     // Update hot reload system if created.
     // TODO(slang-rhi) need to make sure this is not too expensive.
     if (m_hot_reload)
         m_hot_reload->update();
+
+    auto* coverage = m_coverage_state.get();
+    // Hot-reload callbacks may have closed the device.
+    SGL_CHECK(!is_closed(), "Device is closed");
+    SGL_CHECK(
+        !cuda_stream.is_valid() || !coverage || coverage->programs.empty(),
+        "Shader coverage does not support submissions on custom CUDA streams"
+    );
 
     // Pointer to CUDA stream
     void* cuda_stream_ptr;
@@ -1213,16 +1303,6 @@ uint64_t Device::submit_command_buffers(
 
     const uint64_t submit_id = m_global_fence->signaled_value();
 
-    for (CommandBuffer* command_buffer : command_buffers)
-        command_buffer->_notify_submitted(submit_id);
-
-    // Keep the command buffers alive if a retain scope is open.
-    if (!m_retained_command_buffers.empty()) {
-        auto& retained = m_retained_command_buffers.back();
-        for (CommandBuffer* command_buffer : command_buffers)
-            retained.push_back(ref<CommandBuffer>(command_buffer));
-    }
-
     // Handle CUDA interop.
     if (m_supports_cuda_interop && needs_cuda_sync) {
         sync_to_device(cuda_stream_ptr);
@@ -1233,6 +1313,16 @@ uint64_t Device::submit_command_buffers(
                     buffer->copy_to_cuda(cuda_stream_ptr);
             }
         }
+    }
+
+    for (CommandBuffer* command_buffer : command_buffers)
+        command_buffer->_notify_submitted(submit_id);
+
+    // Keep the command buffers alive if a retain scope is open.
+    if (!m_retained_command_buffers.empty()) {
+        auto& retained = m_retained_command_buffers.back();
+        for (CommandBuffer* command_buffer : command_buffers)
+            retained.push_back(ref<CommandBuffer>(command_buffer));
     }
 
     return submit_id;

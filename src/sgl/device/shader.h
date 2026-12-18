@@ -133,9 +133,23 @@ SGL_ENUM_INFO(
 );
 SGL_ENUM_REGISTER(SlangOptimizationLevel);
 
+/// Opt-in compute coverage. Unsupported counter widths never fall back silently.
+struct ShaderCoverageOptions {
+    bool lines{true};
+    bool functions{true};
+    bool branches{true};
+    uint32_t counter_width{64};
+    /// Record hit/miss with non-atomic stores instead of counting executions.
+    bool boolean{false};
+};
+
 /// Slang compiler options.
 /// Can be set when creating a Slang session.
 struct SlangCompilerOptions {
+    /// Disabled by default; options enable shader coverage for this session.
+    std::optional<ShaderCoverageOptions> coverage;
+    void validate_coverage(Device* device) const;
+
     /// Specifies a list of include paths to be used when resolving module/include paths.
     std::vector<std::filesystem::path> include_paths;
 
@@ -692,10 +706,13 @@ struct ShaderProgramDesc {
     std::optional<SlangLinkOptions> link_options;
     std::string label;
 };
+struct ShaderCoverageProgramData;
 struct ShaderProgramData : SlangComponentData {
     SGL_OBJECT(ShaderProgramData)
-    using SlangComponentData::SlangComponentData;
+    ShaderProgramData(Device* device, slang::ISession* session, slang::IComponentType* component);
+    ~ShaderProgramData();
     Slang::ComPtr<rhi::IShaderProgram> rhi_shader_program;
+    std::unique_ptr<ShaderCoverageProgramData> coverage;
 };
 class SGL_API ShaderProgram : public DeviceChild {
     SGL_OBJECT(ShaderProgram)
@@ -726,6 +743,11 @@ public:
 
     const ShaderProgramData* _data() const { return m_data.get(); }
     rhi::IShaderProgram* rhi_shader_program() const { return m_data->rhi_shader_program; }
+
+    /// Experimental coverage state for this compiled program; null/empty when disabled.
+    ref<Buffer> coverage_buffer() const;
+    const std::string& coverage_manifest() const;
+    ShaderCoverageProgramData* _coverage_data() const { return m_data->coverage.get(); }
 
     virtual std::string to_string() const override;
 

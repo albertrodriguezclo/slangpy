@@ -8,6 +8,8 @@
 #include "sgl/device/callback_list.h"
 #include "sgl/device/resource.h"
 #include "sgl/device/shader.h"
+#include "sgl/device/shader_coverage.h"
+#include "sgl/device/shader_coverage_state.h"
 #include "sgl/device/raytracing.h"
 #include "sgl/device/debug_logger.h"
 
@@ -26,6 +28,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -385,6 +388,9 @@ public:
     /// Returns the supported resource states for a given format.
     FormatSupport get_format_support(Format format) const;
 
+    /// Device-wide coverage collection facade. Its snapshots own host data.
+    ref<ShaderCoverageCollector> shader_coverage();
+
     /// Default slang session.
     SlangSession* slang_session() const { return m_slang_session; }
 
@@ -431,11 +437,19 @@ public:
      */
     void close();
 
+    /// Internal close implementation. The callback calls wait(), optionally releasing
+    /// the GIL around it. The rest of close runs with the caller's GIL state unchanged.
+    /// If waiting or flushing the cache fails, teardown has not started and close can be retried.
+    void _close(const std::function<void()>& wait_callback);
+
     /// Check if the device is closed.
     bool is_closed() const { return m_state == State::closed; }
 
     /// Close all open devices.
     static void close_all_devices();
+
+    /// Internal close-all implementation, allowing bindings to wrap each device's wait().
+    static void _close_all_devices(const std::function<void(Device*)>& wait_callback);
 
     /// Release all slang-rhi resources from all devices.
     /// This is used as a workaround during shutdown, to ensure all resources are released
@@ -987,6 +1001,9 @@ public:
     const std::vector<int>& _nvrtc_supported_architectures() const { return m_nvrtc_supported_architectures; }
 
     Blitter* _blitter();
+    /// Returns the session for library-owned shaders, with application coverage disabled.
+    /// Reuses the default session when coverage is already disabled.
+    SlangSession* _internal_slang_session();
     HotReload* _hot_reload() { return m_hot_reload; }
     CacheWriter* _cache_writer() { return m_cache_writer.get(); }
 
@@ -1006,6 +1023,15 @@ private:
     void init();
     void publish();
     std::exception_ptr shutdown(bool notify_callbacks) noexcept;
+
+    friend class ShaderCoverageCollector;
+    friend class ShaderProgram;
+    friend class SlangSession;
+    void _register_shader_coverage(SlangSessionBuild& build);
+    ShaderCoverageCapture _begin_shader_coverage_capture(bool read, bool reset);
+    // Created on first use. Native callers serialize device mutation; Python holds
+    // the GIL through capture submission. Completion owns independent RHI resources.
+    ShaderCoverageStateOwner m_coverage_state;
 
     ref<refl::Layout> reload_builtin_layout();
 
@@ -1049,6 +1075,7 @@ private:
     ref<HotReload> m_hot_reload;
 
     ref<SlangSession> m_slang_session;
+    ref<SlangSession> m_internal_slang_session;
     ref<refl::Layout> m_builtin_layout;
 
     std::vector<Feature> m_features;

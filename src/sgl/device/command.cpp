@@ -2,12 +2,15 @@
 
 #include "command.h"
 
+#include "sgl/device/shader_coverage_internal.h"
+
 #include "sgl/device/helpers.h"
 #include "sgl/device/device.h"
 #include "sgl/device/fence.h"
 #include "sgl/device/resource.h"
 #include "sgl/device/query.h"
 #include "sgl/device/pipeline.h"
+#include "sgl/device/shader.h"
 #include "sgl/device/raytracing.h"
 #include "sgl/device/shader_object.h"
 #include "sgl/device/cuda_utils.h"
@@ -209,6 +212,8 @@ ShaderObject* ComputePassEncoder::bind_pipeline(ComputePipeline* pipeline)
 
     m_thread_group_size = pipeline->thread_group_size();
     rhi::IShaderObject* rhi_root_object = m_rhi_compute_pass_encoder->bindPipeline(pipeline->rhi_pipeline());
+    if (auto* coverage = pipeline->desc().program->_coverage_data())
+        coverage->bind(pipeline->desc().program->rhi_shader_program(), rhi_root_object);
     ShaderObject* root_object = m_command_encoder->_get_root_object(rhi_root_object);
     if (m_command_encoder->device()->debug_printer())
         m_command_encoder->device()->debug_printer()->bind(ShaderCursor(root_object));
@@ -221,6 +226,8 @@ void ComputePassEncoder::bind_pipeline(ComputePipeline* pipeline, ShaderObject* 
     SGL_CHECK_NOT_NULL(root_object);
 
     m_thread_group_size = pipeline->thread_group_size();
+    if (auto* coverage = pipeline->desc().program->_coverage_data())
+        coverage->bind(pipeline->desc().program->rhi_shader_program(), root_object->rhi_shader_object());
     m_rhi_compute_pass_encoder->bindPipeline(pipeline->rhi_pipeline(), root_object->rhi_shader_object());
 }
 
